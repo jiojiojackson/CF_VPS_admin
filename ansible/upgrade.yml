@@ -1,0 +1,151 @@
+---
+- name: 批量升级云主机 (apt update && apt upgrade -y via Cloudflare Tunnel)
+  hosts: all
+  strategy: free
+  gather_facts: false
+  become: true
+
+  tasks:
+    - name: "[STEP:1] 连接主机并检测系统环境"
+      ansible.builtin.shell: |
+        os_info="$(uname -s)"
+        if [ -r /etc/os-release ]; then
+          . /etc/os-release
+          if [ -n "${NAME:-}" ] && [ -n "${VERSION_ID:-}" ]; then
+            os_info="${NAME} ${VERSION_ID}"
+          elif [ -n "${PRETTY_NAME:-}" ]; then
+            os_info="${PRETTY_NAME}"
+          fi
+        fi
+        echo "OS_INFO=${os_info}"
+        echo "KERNEL=$(uname -r)"
+
+        cf_cfg="auto"
+        cf_act=""
+        if command -v systemctl >/dev/null 2>&1; then
+          mpid="$(systemctl show -p MainPID --value cloudflared 2>/dev/null || echo 0)"
+          if [ -f /etc/systemd/system/cloudflared.service.d/protocol.conf ]; then
+            p_env="$(sed -n 's/.*TUNNEL_TRANSPORT_PROTOCOL="\?\([a-zA-Z0-9]*\)"\?.*/\1/p' /etc/systemd/system/cloudflared.service.d/protocol.conf | tail -n 1)"
+            [ -n "$p_env" ] && cf_cfg="$p_env"
+          fi
+          if [ "$cf_cfg" = "auto" ] && [ -n "$mpid" ] && [ "$mpid" != "0" ] && [ -r "/proc/$mpid/cmdline" ]; then
+            cmdline="$(tr '\0' ' ' < "/proc/$mpid/cmdline" 2>/dev/null || true)"
+            p_cli="$(printf '%s\n' "$cmdline" | sed -n 's/.*--protocol[= ]\([a-zA-Z0-9]*\).*/\1/p')"
+            [ -n "$p_cli" ] && cf_cfg="$p_cli"
+          fi
+          if [ "$cf_cfg" = "auto" ]; then
+            for yf in /etc/cloudflared/config.yml /etc/cloudflared/config.yaml; do
+              if [ -r "$yf" ]; then
+                p_yml="$(awk -F: '/^protocol:/{print $2; exit}' "$yf" | tr -d '[:space:]\042\047')"
+                [ -n "$p_yml" ] && cf_cfg="$p_yml"
+                break
+              fi
+            done
+          fi
+          if [ -n "$mpid" ] && [ "$mpid" != "0" ] && command -v journalctl >/dev/null 2>&1; then
+            cf_act="$(journalctl _PID="$mpid" --no-pager 2>/dev/null | sed -n 's/.*Registered tunnel connection.*protocol=\([a-zA-Z0-9]*\).*/\1/p' | tail -n 1)"
+            if [ -z "$cf_act" ]; then
+              cf_act="$(journalctl _PID="$mpid" --no-pager 2>/dev/null | sed -n 's/.*Initial protocol \([a-zA-Z0-9]*\).*/\1/p' | tail -n 1)"
+            fi
+          fi
+          echo "CF_PROTOCOL=${cf_cfg}"
+          [ -n "$cf_act" ] && echo "CF_ACTIVE_PROTOCOL=${cf_act}" || true
+        fi
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: "[STEP:2] 更新软件源索引 (sudo apt update)"
+      ansible.builtin.apt:
+        update_cache: true
+        lock_timeout: 120
+      environment:
+        DEBIAN_FRONTEND: noninteractive
+
+    - name: "[STEP:3] 检查可升级软件包列表"
+      ansible.builtin.shell: |
+        set -o pipefail
+        apt list --upgradable 2>/dev/null | sed '1d' | grep -v '^$' || true
+      args:
+        executable: /bin/bash
+      changed_when: false
+      environment:
+        LC_ALL: C
+
+    - name: "[STEP:4] 执行系统软件包升级 (sudo apt upgrade -y)"
+      ansible.builtin.apt:
+        upgrade: safe
+        dpkg_options: "force-confdef,force-confold"
+        autoremove: "{{ auto_remove | default(false) | bool }}"
+        autoclean: "{{ auto_remove | default(false) | bool }}"
+        lock_timeout: 180
+      environment:
+        DEBIAN_FRONTEND: noninteractive
+        APT_LISTCHANGES_FRONTEND: none
+        NEEDRESTART_MODE: a
+
+    - name: "[STEP:5] 检查系统重启状态"
+      ansible.builtin.shell: |
+        cur_k="$(uname -r)"
+        reboot_req="no"
+        reboot_reason=""
+        reboot_pkgs=""
+
+        for rf in /run/reboot-required /var/run/reboot-required; do
+          if [ -f "$rf" ]; then
+            reboot_req="yes"
+            if [ -f "${rf}.pkgs" ]; then
+              reboot_pkgs="$(awk 'NF && !seen[$0]++' "${rf}.pkgs" | tr '\n' ' ' | sed 's/  */ /g; s/ *$//')"
+            fi
+            reboot_reason="系统标记待重启${reboot_pkgs:+ ($reboot_pkgs)}"
+            break
+          fi
+        done
+
+        if [ "$reboot_req" = "no" ] && command -v needrestart >/dev/null 2>&1; then
+          nr_out="$(needrestart -b -k 2>/dev/null || true)"
+          ksta="$(printf '%s\n' "$nr_out" | awk -F': ' '/^NEEDRESTART-KSTA:/{print $2; exit}')"
+          kcur="$(printf '%s\n' "$nr_out" | awk -F': ' '/^NEEDRESTART-KCUR:/{print $2; exit}')"
+          kexp="$(printf '%s\n' "$nr_out" | awk -F': ' '/^NEEDRESTART-KEXP:/{print $2; exit}')"
+          if [ "$ksta" = "2" ] || [ "$ksta" = "3" ]; then
+            reboot_req="yes"
+            reboot_reason="新内核待生效: ${kcur:-$cur_k} -> ${kexp:-new}"
+          fi
+        fi
+
+        if [ "$reboot_req" = "no" ] && command -v dpkg >/dev/null 2>&1; then
+          flavor="${cur_k##*-}"
+          latest_k=""
+          for img in /boot/vmlinuz-*-"$flavor" /boot/vmlinuz-*; do
+            [ -e "$img" ] || continue
+            v="${img#/boot/vmlinuz-}"
+            case "$v" in
+              *"$flavor") ;;
+              *)
+                if ls /boot/vmlinuz-*-"$flavor" >/dev/null 2>&1; then
+                  continue
+                fi
+                ;;
+            esac
+            if [ -z "$latest_k" ] || dpkg --compare-versions "$v" gt "$latest_k" 2>/dev/null; then
+              latest_k="$v"
+            fi
+          done
+          if [ -n "$latest_k" ] && dpkg --compare-versions "$latest_k" gt "$cur_k" 2>/dev/null; then
+            reboot_req="yes"
+            reboot_reason="新内核已安装待重启: ${cur_k} -> ${latest_k}"
+          fi
+        fi
+
+        echo "REBOOT_REQUIRED=${reboot_req}"
+        if [ -n "$reboot_reason" ]; then
+          echo "REBOOT_REASON=${reboot_reason}"
+        fi
+        if [ -n "$reboot_pkgs" ]; then
+          for p in $reboot_pkgs; do
+            echo "$p"
+          done
+        fi
+      args:
+        executable: /bin/bash
+      changed_when: false

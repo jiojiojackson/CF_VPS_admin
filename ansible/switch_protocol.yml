@@ -1,0 +1,128 @@
+---
+- name: 切换云主机 Cloudflare Tunnel 传输协议 (auto / quic / http2)
+  hosts: all
+  strategy: free
+  gather_facts: false
+  become: true
+
+  tasks:
+    - name: "[STEP:1] 写入协议配置并触发 cloudflared 平滑重启"
+      ansible.builtin.shell: |
+        set -euo pipefail
+        target_proto="{{ target_protocol | default('auto') }}"
+        case "$target_proto" in
+          auto|quic|http2) ;;
+          *)
+            echo "不支持的协议: $target_proto" >&2
+            exit 2
+            ;;
+        esac
+
+        if ! systemctl cat cloudflared >/dev/null 2>&1; then
+          echo "未检测到 systemd cloudflared.service 服务" >&2
+          exit 3
+        fi
+
+        mkdir -p /etc/systemd/system/cloudflared.service.d
+        dropin="/etc/systemd/system/cloudflared.service.d/protocol.conf"
+        rm -f /tmp/.cfvps_protocol.conf.bak /tmp/.cfvps_proto_rollback
+
+        if [ -f "$dropin" ]; then
+          cp "$dropin" /tmp/.cfvps_protocol.conf.bak
+        fi
+
+        for yf in /etc/cloudflared/config.yml /etc/cloudflared/config.yaml; do
+          if [ -f "$yf" ] && grep -q '^protocol:' "$yf"; then
+            sed -i.cfvpsbak "s/^protocol:.*/protocol: ${target_proto}/" "$yf"
+          fi
+        done
+
+        cat > "$dropin" <<EOF
+        # Managed by CF VPS Admin
+        [Service]
+        Environment="TUNNEL_TRANSPORT_PROTOCOL=${target_proto}"
+        EOF
+
+        systemctl daemon-reload
+
+        cat > /tmp/.cfvps_switch_proto.sh <<'WATCHDOG'
+        #!/bin/bash
+        rm -f /tmp/.cfvps_proto_rollback
+        sleep 1.5
+        systemctl restart cloudflared
+        ok=0
+        for _ in $(seq 1 25); do
+          sleep 1
+          mpid="$(systemctl show -p MainPID --value cloudflared 2>/dev/null || echo 0)"
+          if [ -n "$mpid" ] && [ "$mpid" != "0" ] && systemctl is-active --quiet cloudflared; then
+            if journalctl _PID="$mpid" --no-pager 2>/dev/null | grep -q "Registered tunnel connection"; then
+              ok=1
+              break
+            fi
+          fi
+        done
+        if [ "$ok" != "1" ]; then
+          if [ -f /tmp/.cfvps_protocol.conf.bak ]; then
+            cp /tmp/.cfvps_protocol.conf.bak /etc/systemd/system/cloudflared.service.d/protocol.conf
+          else
+            rm -f /etc/systemd/system/cloudflared.service.d/protocol.conf
+          fi
+          echo "yes" > /tmp/.cfvps_proto_rollback
+          systemctl daemon-reload
+          systemctl restart cloudflared
+        fi
+        WATCHDOG
+        chmod 700 /tmp/.cfvps_switch_proto.sh
+        nohup setsid /bin/bash /tmp/.cfvps_switch_proto.sh >/tmp/.cfvps_switch_proto.log 2>&1 </dev/null &
+        echo "TARGET_PROTOCOL=${target_proto}"
+      args:
+        executable: /bin/bash
+
+    - name: "重置本地 SSH 复用连接等待隧道切换"
+      ansible.builtin.meta: reset_connection
+
+    - name: "[STEP:2] 等待 Cloudflare Tunnel 重新建立边缘连接"
+      ansible.builtin.wait_for_connection:
+        delay: 4
+        sleep: 2
+        connect_timeout: 12
+        timeout: 65
+
+    - name: "[STEP:3] 校验当前生效的 Cloudflare Tunnel 传输协议"
+      ansible.builtin.shell: |
+        rollback="no"
+        if [ -f /tmp/.cfvps_proto_rollback ]; then
+          rollback="$(cat /tmp/.cfvps_proto_rollback 2>/dev/null || echo yes)"
+          rm -f /tmp/.cfvps_proto_rollback
+        fi
+
+        cf_cfg="auto"
+        cf_act=""
+        mpid="$(systemctl show -p MainPID --value cloudflared 2>/dev/null || echo 0)"
+
+        if [ -f /etc/systemd/system/cloudflared.service.d/protocol.conf ]; then
+          p_env="$(sed -n 's/.*TUNNEL_TRANSPORT_PROTOCOL="\?\([a-zA-Z0-9]*\)"\?.*/\1/p' /etc/systemd/system/cloudflared.service.d/protocol.conf | tail -n 1)"
+          [ -n "$p_env" ] && cf_cfg="$p_env"
+        fi
+
+        for _ in 1 2 3 4 5; do
+          if [ -n "$mpid" ] && [ "$mpid" != "0" ] && command -v journalctl >/dev/null 2>&1; then
+            cf_act="$(journalctl _PID="$mpid" --no-pager 2>/dev/null | sed -n 's/.*Registered tunnel connection.*protocol=\([a-zA-Z0-9]*\).*/\1/p' | tail -n 1)"
+            if [ -z "$cf_act" ]; then
+              cf_act="$(journalctl _PID="$mpid" --no-pager 2>/dev/null | sed -n 's/.*Initial protocol \([a-zA-Z0-9]*\).*/\1/p' | tail -n 1)"
+            fi
+          fi
+          [ -n "$cf_act" ] && break
+          sleep 1
+        done
+
+        echo "CF_PROTOCOL=${cf_cfg}"
+        [ -n "$cf_act" ] && echo "CF_ACTIVE_PROTOCOL=${cf_act}" || true
+
+        if [ "$rollback" = "yes" ]; then
+          echo "目标协议切换后未能连接 Cloudflare 边缘节点（可能服务器阻断了 UDP 7844），已自动回滚为 ${cf_cfg}" >&2
+          exit 1
+        fi
+      args:
+        executable: /bin/bash
+      changed_when: false

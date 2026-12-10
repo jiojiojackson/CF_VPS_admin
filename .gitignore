@@ -1,0 +1,48 @@
+# ==========================================
+# Private Host Inventory, Tokens & Secrets
+# ==========================================
+ansible/inventory.ini
+run_inventory.json
+hosts.json
+service_token.json
+token_id
+token_secret
+.env
+.env.*
+*.key
+*.pem
+*.secret
+*.rdp
+*.command
+
+# ==========================================
+# macOS App Bundle & Swift Build Artifacts
+# ==========================================
+CF VPS Admin.app/
+*.app/
+*.icns
+.build/
+.swiftpm/
+DerivedData/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+
+# ==========================================
+# Ansible & Python Caches
+# ==========================================
+__pycache__/
+*.py[cod]
+*.retry
+*.log
+
+# ==========================================
+# macOS & Editor Metadata
+# ==========================================
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+.vscode/
+.idea/
+*.swp
+*~

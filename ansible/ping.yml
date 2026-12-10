@@ -1,0 +1,126 @@
+---
+- name: 测试云主机 SSH 连接、Sudo 权限与待重启状态 (Cloudflare Tunnel)
+  hosts: all
+  strategy: free
+  gather_facts: false
+  become: true
+
+  tasks:
+    - name: "[STEP:1] 验证 SSH 免密、Sudo 权限与系统待重启状态"
+      ansible.builtin.shell: |
+        os_info="$(uname -s)"
+        if [ -r /etc/os-release ]; then
+          . /etc/os-release
+          if [ -n "${NAME:-}" ] && [ -n "${VERSION_ID:-}" ]; then
+            os_info="${NAME} ${VERSION_ID}"
+          elif [ -n "${PRETTY_NAME:-}" ]; then
+            os_info="${PRETTY_NAME}"
+          fi
+        elif command -v sw_vers >/dev/null 2>&1; then
+          os_info="macOS $(sw_vers -productVersion 2>/dev/null || true)"
+        fi
+        cur_k="$(uname -r)"
+        up_info="$(uptime -p 2>/dev/null || uptime | sed 's/^ *//')"
+
+        echo "OS_INFO=${os_info}"
+        echo "KERNEL=${cur_k}"
+        echo "UPTIME=${up_info}"
+
+        reboot_req="no"
+        reboot_reason=""
+        reboot_pkgs=""
+
+        # Layer 1: /run/reboot-required or /var/run/reboot-required
+        for rf in /run/reboot-required /var/run/reboot-required; do
+          if [ -f "$rf" ]; then
+            reboot_req="yes"
+            if [ -f "${rf}.pkgs" ]; then
+              reboot_pkgs="$(awk 'NF && !seen[$0]++' "${rf}.pkgs" | tr '\n' ' ' | sed 's/  */ /g; s/ *$//')"
+            fi
+            reboot_reason="系统标记待重启${reboot_pkgs:+ ($reboot_pkgs)}"
+            break
+          fi
+        done
+
+        # Layer 2: needrestart kernel status (Ubuntu/Debian minimal images)
+        if [ "$reboot_req" = "no" ] && command -v needrestart >/dev/null 2>&1; then
+          nr_out="$(needrestart -b -k 2>/dev/null || true)"
+          ksta="$(printf '%s\n' "$nr_out" | awk -F': ' '/^NEEDRESTART-KSTA:/{print $2; exit}')"
+          kcur="$(printf '%s\n' "$nr_out" | awk -F': ' '/^NEEDRESTART-KCUR:/{print $2; exit}')"
+          kexp="$(printf '%s\n' "$nr_out" | awk -F': ' '/^NEEDRESTART-KEXP:/{print $2; exit}')"
+          if [ "$ksta" = "2" ] || [ "$ksta" = "3" ]; then
+            reboot_req="yes"
+            reboot_reason="新内核待生效: ${kcur:-$cur_k} -> ${kexp:-new}"
+          fi
+        fi
+
+        # Layer 3: fallback /boot/vmlinuz-* version comparison via dpkg
+        if [ "$reboot_req" = "no" ] && command -v dpkg >/dev/null 2>&1; then
+          flavor="${cur_k##*-}"
+          latest_k=""
+          for img in /boot/vmlinuz-*-"$flavor" /boot/vmlinuz-*; do
+            [ -e "$img" ] || continue
+            v="${img#/boot/vmlinuz-}"
+            case "$v" in
+              *"$flavor") ;;
+              *)
+                if ls /boot/vmlinuz-*-"$flavor" >/dev/null 2>&1; then
+                  continue
+                fi
+                ;;
+            esac
+            if [ -z "$latest_k" ] || dpkg --compare-versions "$v" gt "$latest_k" 2>/dev/null; then
+              latest_k="$v"
+            fi
+          done
+          if [ -n "$latest_k" ] && dpkg --compare-versions "$latest_k" gt "$cur_k" 2>/dev/null; then
+            reboot_req="yes"
+            reboot_reason="新内核已安装待重启: ${cur_k} -> ${latest_k}"
+          fi
+        fi
+
+        echo "REBOOT_REQUIRED=${reboot_req}"
+        if [ -n "$reboot_reason" ]; then
+          echo "REBOOT_REASON=${reboot_reason}"
+        fi
+
+        cf_cfg="auto"
+        cf_act=""
+        if command -v systemctl >/dev/null 2>&1; then
+          mpid="$(systemctl show -p MainPID --value cloudflared 2>/dev/null || echo 0)"
+          if [ -f /etc/systemd/system/cloudflared.service.d/protocol.conf ]; then
+            p_env="$(sed -n 's/.*TUNNEL_TRANSPORT_PROTOCOL="\?\([a-zA-Z0-9]*\)"\?.*/\1/p' /etc/systemd/system/cloudflared.service.d/protocol.conf | tail -n 1)"
+            [ -n "$p_env" ] && cf_cfg="$p_env"
+          fi
+          if [ "$cf_cfg" = "auto" ] && [ -n "$mpid" ] && [ "$mpid" != "0" ] && [ -r "/proc/$mpid/cmdline" ]; then
+            cmdline="$(tr '\0' ' ' < "/proc/$mpid/cmdline" 2>/dev/null || true)"
+            p_cli="$(printf '%s\n' "$cmdline" | sed -n 's/.*--protocol[= ]\([a-zA-Z0-9]*\).*/\1/p')"
+            [ -n "$p_cli" ] && cf_cfg="$p_cli"
+          fi
+          if [ "$cf_cfg" = "auto" ]; then
+            for yf in /etc/cloudflared/config.yml /etc/cloudflared/config.yaml; do
+              if [ -r "$yf" ]; then
+                p_yml="$(awk -F: '/^protocol:/{print $2; exit}' "$yf" | tr -d '[:space:]\042\047')"
+                [ -n "$p_yml" ] && cf_cfg="$p_yml"
+                break
+              fi
+            done
+          fi
+          if [ -n "$mpid" ] && [ "$mpid" != "0" ] && command -v journalctl >/dev/null 2>&1; then
+            cf_act="$(journalctl _PID="$mpid" --no-pager 2>/dev/null | sed -n 's/.*Registered tunnel connection.*protocol=\([a-zA-Z0-9]*\).*/\1/p' | tail -n 1)"
+            if [ -z "$cf_act" ]; then
+              cf_act="$(journalctl _PID="$mpid" --no-pager 2>/dev/null | sed -n 's/.*Initial protocol \([a-zA-Z0-9]*\).*/\1/p' | tail -n 1)"
+            fi
+          fi
+          echo "CF_PROTOCOL=${cf_cfg}"
+          [ -n "$cf_act" ] && echo "CF_ACTIVE_PROTOCOL=${cf_act}" || true
+        fi
+
+        if [ -n "$reboot_pkgs" ]; then
+          for p in $reboot_pkgs; do
+            echo "$p"
+          done
+        fi
+      args:
+        executable: /bin/bash
+      changed_when: false
