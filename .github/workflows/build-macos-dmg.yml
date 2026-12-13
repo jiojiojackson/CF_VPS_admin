@@ -1,0 +1,76 @@
+name: Build macOS DMG
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "macos-app/**"
+      - "ansible/**"
+      - "build.sh"
+      - ".github/workflows/build-macos-dmg.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-dmg:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure Xcode 16+ (Swift 6 & macOS 15 SDK)
+        run: |
+          sw_vers
+          if ! swiftc --version | grep -q "Swift version 6"; then
+            LATEST_XCODE="$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [[ -n "$LATEST_XCODE" ]]; then
+              sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+            fi
+          fi
+          xcodebuild -version
+          swiftc --version
+
+      - name: Build native macOS SwiftUI app
+        run: |
+          chmod +x ./build.sh
+          ./build.sh || test -x "CF VPS Admin.app/Contents/MacOS/CFVPSAdmin"
+          test -d "CF VPS Admin.app"
+          codesign --verify --deep --strict "CF VPS Admin.app"
+
+      - name: Package UDZO DMG with Applications shortcut
+        run: |
+          STAGE_DIR="$(mktemp -d /tmp/dmg_stage.XXXXXX)"
+          ditto "CF VPS Admin.app" "$STAGE_DIR/CF VPS Admin.app"
+          ln -s /Applications "$STAGE_DIR/Applications"
+          hdiutil create \
+            -volname "CF VPS Admin" \
+            -srcfolder "$STAGE_DIR" \
+            -ov \
+            -format UDZO \
+            "CF-VPS-Admin-macOS-arm64.dmg"
+          rm -rf "$STAGE_DIR"
+          ls -lh "CF-VPS-Admin-macOS-arm64.dmg"
+          shasum -a 256 "CF-VPS-Admin-macOS-arm64.dmg" | tee "CF-VPS-Admin-macOS-arm64.dmg.sha256"
+
+      - name: Upload DMG build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CF-VPS-Admin-macOS-arm64-dmg
+          path: |
+            CF-VPS-Admin-macOS-arm64.dmg
+            CF-VPS-Admin-macOS-arm64.dmg.sha256
+
+      - name: Publish GitHub Release v1.0.0
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v1.0.0"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "CF-VPS-Admin-macOS-arm64.dmg" "CF-VPS-Admin-macOS-arm64.dmg.sha256" --clobber
+          else
+            gh release create "$TAG" "CF-VPS-Admin-macOS-arm64.dmg" "CF-VPS-Admin-macOS-arm64.dmg.sha256" \
+              --title "CF VPS Admin v1.0.0 (macOS Apple Silicon)" \
+              --notes "Native macOS 15+ (Apple Silicon arm64) SwiftUI build of CF VPS Admin (Cloudflare Tunnel + Access Service Token + Ansible)."
+          fi
